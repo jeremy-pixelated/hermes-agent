@@ -6,7 +6,13 @@ refresh; this module supplies ``HermesTokenStorage`` (on-disk persistence), the 
 listener and ``build_oauth_auth()`` (legacy entry point). client_id is Hermes' Client ID Metadata
 Document URL (CIMD) when the server supports it, else RFC 7591 DCR. ``mcp_servers.<name>.oauth`` keys
 (all optional): client_id, client_secret, scope, redirect_port, redirect_uri (proxy callback),
-redirect_host, client_name, client_metadata_url, cimd, user_agent, timeout."""
+redirect_host, client_name, client_metadata_url, cimd, user_agent, timeout, authorization_server,
+include_resource. ``authorization_server`` and ``include_resource: false`` are opt-in overrides
+(``include_resource`` defaults to true). A pinned HTTPS authority, written in canonical form, must share an
+advertised origin; until the active metadata names exactly that issuer, no registration, authorization,
+code-exchange or refresh request is sent (``HermesProviderMixin``). Scope-based servers such as Entra v2 can
+omit the RFC 8707 resource parameter with ``include_resource: false``, which removes that audience signal.
+Issuer, callback, PKCE and refresh binding remain enforced."""
 
 from pm import install_hint
 import asyncio

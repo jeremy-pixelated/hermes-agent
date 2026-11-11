@@ -43,10 +43,13 @@ async def _discover(client, provider):
     # RFC 9728 lets a resource advertise several authorization servers; a browser-only
     # server often comes first and the device-code one later, so try each in order.
     servers = [str(url) for url in prm.authorization_servers] if prm else [None]
+    pinned = getattr(provider, "_hermes_authorization_server", None) is not None
+    if pinned:
+        servers = [provider._select_authorization_server([url for url in servers if url is not None])]
     failures = []
     for auth_server_url in servers:
         try:
-            metadata = await _device_metadata(client, context.server_url, auth_server_url)
+            metadata = await _device_metadata(client, context.server_url, auth_server_url, strict_issuer=pinned)
         except (RuntimeError, OAuthFlowError, ValueError) as exc:
             failures.append((auth_server_url, exc))
             continue
@@ -59,7 +62,7 @@ async def _discover(client, provider):
                        + "; ".join(f"{url}: {exc}" for url, exc in failures))
 
 
-async def _device_metadata(client, server_url, auth_server_url):
+async def _device_metadata(client, server_url, auth_server_url, *, strict_issuer=False):
     """Issuer-bound device metadata of one authorization server; raises when it is unusable."""
     from mcp.client.auth.utils import build_oauth_authorization_server_metadata_discovery_urls
 
@@ -73,6 +76,9 @@ async def _device_metadata(client, server_url, auth_server_url):
         if not data.get("device_authorization_endpoint"):
             raise RuntimeError("Server does not advertise device authorization; use --flow browser if supported")
         metadata = DeviceOAuthMetadata.model_validate(data)
+        if strict_issuer:  # a pinned authority needs the exact issuer, not the normalized comparison below
+            from mcp.client.auth.utils import validate_metadata_issuer
+            validate_metadata_issuer(metadata, auth_server_url)
         # The advertised identifier reaches here as str(AnyHttpUrl) with a trailing "/" (pydantic
         # normalizes a host-only URL to its root path) while the document issuer keeps the advertised
         # form, so the SDK's exact-string check (RFC 8414 §3.3) would reject Google's issuer
@@ -147,7 +153,9 @@ async def _authorize(client, provider, cfg):
 
     context = provider.context
     resource = context.get_resource_url()
-    data = {"client_id": context.client_info.client_id, "resource": resource}
+    data = {"client_id": context.client_info.client_id}
+    if getattr(provider, "_hermes_include_resource", True):
+        data["resource"] = resource
     if context.client_metadata.scope:
         data["scope"] = context.client_metadata.scope
     data.update(google_offline_access_params(context))
@@ -164,7 +172,9 @@ async def _authorize(client, provider, cfg):
     print(f"\n  MCP OAuth: open {verification} on any device.\n  Code: {authorization['user_code']}\n"
           "  Waiting for approval...\n", file=sys.stderr, flush=True)
     token_data = {"client_id": context.client_info.client_id, "device_code": authorization["device_code"],
-                  "grant_type": DEVICE_GRANT, "resource": resource}
+                  "grant_type": DEVICE_GRANT}
+    if getattr(provider, "_hermes_include_resource", True):
+        token_data["resource"] = resource
     token_data, headers = context.prepare_token_auth(token_data, {})
     httpx = sdk_httpx()
     while True:
@@ -213,7 +223,9 @@ async def login_device(name, server_url, oauth_config):
     cfg["_resolved_port"] = cfg.get("redirect_port", 8420)
     provider = HermesMCPOAuthProvider(server_url=server_url, server_name=name, storage=storage,
                                      client_metadata=_build_client_metadata(cfg),
-                                     token_user_agent=cfg.get("user_agent"))
+                                     token_user_agent=cfg.get("user_agent"),
+                                     authorization_server=cfg.get("authorization_server"),
+                                     include_resource=cfg.get("include_resource", True))
     httpx = sdk_httpx()
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:

@@ -80,6 +80,14 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
         ``expires_at``) makes the SDK refresh first. Metadata is restored from disk, else discovered
         pre-flight when we hold tokens but no metadata: otherwise ``_refresh_token`` guesses
         ``{server_url}/token`` (wrong for split-origin providers), 404s, and we fall to browser reauth."""
+        try:
+            await self._hermes_initialize_with_prefetch()
+        except BaseException:
+            if getattr(self, "_hermes_authorization_server", None) is not None:
+                self._initialized = False  # the SDK set it before the prefetch; a retry must run the prefetch again
+            raise
+
+    async def _hermes_initialize_with_prefetch(self) -> None:
         await super()._initialize()  # HermesProviderMixin: restores metadata from disk, enforces issuer binding
         tokens = self.context.current_tokens
         if tokens is not None and tokens.expires_in is not None:
@@ -93,7 +101,14 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
         if tokens is not None and self.context.oauth_metadata is None:
             try:
                 await self._prefetch_oauth_metadata()
-            except Exception as exc:  # pragma: no cover — the SDK's 401-branch discovery runs next request
+            except Exception as exc:  # The SDK normally discovers metadata on the next 401.
+                pin = self._hermes_authorization_server
+                if pin is not None:  # Never refresh against guessed endpoints for an explicit authority.
+                    if "oauth.authorization_server" in str(exc):
+                        raise
+                    from mcp.client.auth.exceptions import OAuthFlowError
+                    raise OAuthFlowError(f"{self._hermes_pin_label()}: discovery for oauth.authorization_server {pin} "
+                                         f"failed ({type(exc).__name__}: {exc}); no refresh was attempted") from exc
                 self._log_nonfatal("pre-flight metadata discovery", exc)
             else:
                 from tools.mcp_oauth_provider import enforce_refresh_token_issuer
@@ -121,15 +136,25 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
                 logger.debug("MCP OAuth '%s': %s discovery to %s failed: %s", self._hermes_server_name, label, url, exc)
                 return None
         async with httpx.AsyncClient(timeout=10.0) as client:
+            pin = self._hermes_authorization_server
+            selected = None
             # PRM discovery to learn the authorization_server URL.
             for url in build_protected_resource_metadata_discovery_urls(None, server_url):
                 resp = await _send(client, url, "PRM")
                 prm = await handle_protected_resource_response(resp) if resp is not None else None
                 if prm:
+                    if pin is not None:
+                        await self._validate_resource_match(prm)  # as the browser and device paths do
                     self.context.protected_resource_metadata = prm
                     if prm.authorization_servers:
-                        self.context.auth_server_url = str(prm.authorization_servers[0])
+                        selected = self._select_authorization_server([str(url) for url in prm.authorization_servers])
+                        self.context.auth_server_url = selected
                     break
+            if pin is not None and selected is None:
+                # No usable protected-resource metadata: the legacy path would use the MCP origin as authority.
+                from mcp.client.auth.exceptions import OAuthFlowError
+                raise OAuthFlowError(f"{self._hermes_pin_label()}: no usable protected-resource metadata, so "
+                                     f"oauth.authorization_server {pin} cannot be confirmed; discovery stopped.")
             # ASM discovery against auth_server_url (server_url fallback for legacy providers).
             for url in build_oauth_authorization_server_metadata_discovery_urls(self.context.auth_server_url, server_url):
                 resp = await _send(client, url, "ASM")
@@ -139,6 +164,9 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
                 if not ok:
                     break
                 if asm:
+                    if pin is not None:
+                        from mcp.client.auth.utils import validate_metadata_issuer
+                        validate_metadata_issuer(asm, pin)
                     self.context.oauth_metadata = asm
                     storage = self._hermes_storage()  # persist now so a later cold-load skips discovery
                     if storage is not None:
@@ -146,6 +174,11 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
                     logger.debug("MCP OAuth '%s': pre-flight ASM discovered token_endpoint=%s",
                                  self._hermes_server_name, asm.token_endpoint)
                     break
+
+            if pin is not None and self.context.oauth_metadata is None:
+                from mcp.client.auth.exceptions import OAuthFlowError
+                raise OAuthFlowError(f"{self._hermes_pin_label()}: no authorization-server metadata found for "
+                                     f"oauth.authorization_server {pin}")
 
     def _persist_oauth_metadata_if_changed(self) -> None:
         """Save metadata the SDK discovered lazily (401 branch); no-op when absent/unchanged."""
