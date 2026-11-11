@@ -753,7 +753,7 @@ async def _attempt(awaitable):
     how the request ended, so an unfixed provider fails on the leak itself."""
     try:
         return await awaitable
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return exc
 
 
