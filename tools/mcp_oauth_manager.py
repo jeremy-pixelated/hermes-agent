@@ -93,7 +93,9 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
         if tokens is not None and self.context.oauth_metadata is None:
             try:
                 await self._prefetch_oauth_metadata()
-            except Exception as exc:  # pragma: no cover — the SDK's 401-branch discovery runs next request
+            except Exception as exc:  # The SDK normally discovers metadata on the next 401.
+                if self._hermes_authorization_server is not None:
+                    raise  # Never refresh against guessed endpoints for an explicit authority.
                 self._log_nonfatal("pre-flight metadata discovery", exc)
             else:
                 from tools.mcp_oauth_provider import enforce_refresh_token_issuer
@@ -128,7 +130,7 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
                 if prm:
                     self.context.protected_resource_metadata = prm
                     if prm.authorization_servers:
-                        self.context.auth_server_url = str(prm.authorization_servers[0])
+                        self.context.auth_server_url = self._select_authorization_server([str(url) for url in prm.authorization_servers])
                     break
             # ASM discovery against auth_server_url (server_url fallback for legacy providers).
             for url in build_oauth_authorization_server_metadata_discovery_urls(self.context.auth_server_url, server_url):
@@ -139,6 +141,9 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
                 if not ok:
                     break
                 if asm:
+                    if self._hermes_authorization_server is not None:
+                        from mcp.client.auth.utils import validate_metadata_issuer
+                        validate_metadata_issuer(asm, self.context.auth_server_url)
                     self.context.oauth_metadata = asm
                     storage = self._hermes_storage()  # persist now so a later cold-load skips discovery
                     if storage is not None:
@@ -146,6 +151,10 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
                     logger.debug("MCP OAuth '%s': pre-flight ASM discovered token_endpoint=%s",
                                  self._hermes_server_name, asm.token_endpoint)
                     break
+
+            if self._hermes_authorization_server is not None and self.context.oauth_metadata is None:
+                from mcp.client.auth.exceptions import OAuthFlowError
+                raise OAuthFlowError("No metadata found for oauth.authorization_server")
 
     def _persist_oauth_metadata_if_changed(self) -> None:
         """Save metadata the SDK discovered lazily (401 branch); no-op when absent/unchanged."""

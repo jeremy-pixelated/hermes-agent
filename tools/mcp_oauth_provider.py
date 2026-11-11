@@ -87,12 +87,40 @@ class HermesProviderMixin:
 
     _hermes_logger: logging.Logger = logger
 
-    def __init__(self, *args: Any, token_user_agent: str | None = None, oauth_flow: str = "browser", **kwargs: Any):
+    def __init__(self, *args: Any, token_user_agent: str | None = None, oauth_flow: str = "browser",
+                 authorization_server: str | None = None, include_resource: bool = True, **kwargs: Any):
+        if not isinstance(include_resource, bool):
+            raise ValueError("oauth.include_resource must be a boolean")
+        if authorization_server is not None:
+            parts = urlsplit(authorization_server) if isinstance(authorization_server, str) else None
+            if (parts is None or parts.scheme != "https" or not parts.hostname or parts.username is not None
+                    or parts.query or parts.fragment):
+                raise ValueError("oauth.authorization_server must be an HTTPS issuer URL without userinfo, query or fragment")
+        self._hermes_authorization_server = authorization_server
         super().__init__(*args, **kwargs)
+        self._hermes_include_resource = include_resource
+        if not include_resource:
+            # Entra v2 derives the audience from scopes. Keep the opt-out local to this provider.
+            self.context.should_include_resource_param = lambda protocol_version=None: False
         self._hermes_oauth_flow = oauth_flow
         # oauth.user_agent — stamped onto token-endpoint requests only; some authorization servers/WAFs
         # reject httpx's default (#75576).
         self._hermes_token_user_agent = token_user_agent
+
+    def _select_authorization_server(self, advertised: list[str]) -> str:
+        """Select a concrete tenant on an advertised origin without relaxing issuer checks."""
+        selected = getattr(self, "_hermes_authorization_server", None)
+        if selected is None:
+            return super()._select_authorization_server(advertised)
+        parts = urlsplit(selected)
+        origin = (parts.scheme, parts.hostname, 443 if parts.port is None else parts.port)
+        for url in advertised:
+            candidate = urlsplit(url)
+            if (candidate.username is None and candidate.password is None
+                    and (candidate.scheme, candidate.hostname, 443 if candidate.port is None else candidate.port) == origin):
+                return selected
+        from mcp.client.auth.exceptions import OAuthFlowError
+        raise OAuthFlowError("oauth.authorization_server must share an advertised authorization server's HTTPS origin")
 
     async def _perform_authorization(self):
         info = self.context.client_info
@@ -173,6 +201,8 @@ class HermesProviderMixin:
         # responses may be long-lived SSE streams (for example GET /v2/mcp),
         # and response.aread() would wait for that stream to end while holding
         # the OAuth state semaphore.
+        if getattr(self, "_hermes_authorization_server", None) is not None:
+            return response  # Explicit selection keeps the SDK's exact issuer check.
         req = getattr(response, "request", None)
         request_path = urlsplit(str(req.url)).path if req is not None else ""
         if not any(request_path == base or request_path.startswith(f"{base}/")
@@ -416,6 +446,18 @@ class HermesProviderMixin:
             meta = storage.load_oauth_metadata()
             if meta is not None:
                 self.context.oauth_metadata = meta
+        selected = getattr(self, "_hermes_authorization_server", None)
+        if selected is not None:
+            meta = self.context.oauth_metadata
+            if meta is not None and str(meta.issuer) != selected:
+                self.context.oauth_metadata = None
+            elif meta is not None:
+                self.context.auth_server_url = selected
+            from mcp.client.auth.utils import credentials_match_issuer
+            info = self.context.client_info
+            if info is not None and not credentials_match_issuer(info, selected, self.context.client_metadata_url):
+                self.context.client_info = None
+                self.context.clear_tokens()
         enforce_refresh_token_issuer(self.context)
 
     async def _store_tokens(self, token_response) -> None:
@@ -640,4 +682,6 @@ def build_provider_kwargs(cfg: dict, storage: HermesTokenStorage, *, ssh_proxy_h
         "callback_handler": mo._make_callback_waiter(port, cfg.get("_cimd_url"), timeout=float(cfg.get("timeout", 300))),
         "token_user_agent": mo.token_request_user_agent(cfg),
         "oauth_flow": cfg.get("flow", "browser"),
+        "authorization_server": cfg.get("authorization_server"),
+        "include_resource": cfg.get("include_resource", True),
         **mo.cimd_provider_kwargs(cfg)}
