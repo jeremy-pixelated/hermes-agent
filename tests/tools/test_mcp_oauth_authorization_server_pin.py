@@ -633,6 +633,9 @@ class _Hit:
     def __init__(self, method, url, body, content, headers):
         self.method, self.url, self.body, self.content, self.headers = method, url, body, content, headers
 
+    def __repr__(self):
+        return f"{self.method} {self.url} fields={sorted(self.body)}"
+
 
 class _LeakWorld:
     """A hostile-capable world: the resource's discovery documents can be missing, broken or its own, the
@@ -718,7 +721,10 @@ def _build(monkeypatch, kind, oauth_block=PREREGISTERED):
     return get_manager().get_or_build_provider("srv", RESOURCE, dict(oauth_block))
 
 
-def _fake_login(provider, iss=PINNED):
+def _fake_login(provider, iss=None):
+    """Redirect and callback handlers that never touch a browser. The callback carries no ``iss`` by default:
+    the authorization response a relay or an authorization server that omits it would deliver, so the SDK's
+    RFC 9207 check does not stand in the way and only the pin can."""
     from tools.mcp_oauth import _authorization_code_result
     seen = {}
 
@@ -736,6 +742,22 @@ def _fake_login(provider, iss=PINNED):
 async def _get(provider, httpx):
     async with httpx.AsyncClient(auth=provider) as client:  # routed into the world by ``sdk_world``
         return await client.get(RESOURCE)
+
+
+async def _attempt(awaitable):
+    """The exception the request ended in, or its response. Lets a test look at what was SENT before it looks at
+    how the request ended, so an unfixed provider fails on the leak itself."""
+    try:
+        return await awaitable
+    except Exception as exc:  # noqa: BLE001
+        return exc
+
+
+def _assert_refused(outcome, world, *, allow_posts=False):
+    from mcp.client.auth.exceptions import OAuthFlowError
+    _assert_nothing_leaked(world, allow_posts=allow_posts)
+    assert isinstance(outcome, OAuthFlowError), outcome
+    _names_key_and_server(outcome)
 
 
 def _assert_nothing_leaked(world, *, allow_posts=False):
@@ -757,15 +779,12 @@ async def test_browser_login_without_usable_protected_resource_metadata_is_refus
         home, httpx, sdk_world, monkeypatch, kind, origin_asm, prm):
     """No PRM (404 on every candidate), a PRM the SDK rejects, or one with an empty list used to send the SDK down
     its legacy path: the MCP origin became the authority and received the secret, code and verifier."""
-    from mcp.client.auth.exceptions import OAuthFlowError
     world = sdk_world(_LeakWorld(httpx, prm=prm, origin_asm=origin_asm))
     provider = _build(monkeypatch, kind)
     seen = _fake_login(provider)
-    with pytest.raises(OAuthFlowError) as raised:
-        await _get(provider, httpx)
-    _names_key_and_server(raised.value)
+    outcome = await _attempt(_get(provider, httpx))
+    _assert_refused(outcome, world)
     assert "authorize_url" not in seen  # the browser was never opened
-    _assert_nothing_leaked(world)
 
 
 @pytest.mark.asyncio
@@ -775,15 +794,12 @@ async def test_browser_login_with_valid_prm_but_no_authorization_server_metadata
         home, httpx, sdk_world, monkeypatch, kind, asm):
     """The SDK would use ``{mcp-origin}/authorize`` and ``/token``; a pre-registered client needs no registration
     request, so nothing else stopped it."""
-    from mcp.client.auth.exceptions import OAuthFlowError
     world = sdk_world(_LeakWorld(httpx, asm=asm))
     provider = _build(monkeypatch, kind)
     seen = _fake_login(provider)
-    with pytest.raises(OAuthFlowError) as raised:
-        await _get(provider, httpx)
-    _names_key_and_server(raised.value)
+    outcome = await _attempt(_get(provider, httpx))
+    _assert_refused(outcome, world)
     assert "authorize_url" not in seen
-    _assert_nothing_leaked(world)
 
 
 @pytest.mark.asyncio
@@ -793,10 +809,10 @@ async def test_browser_login_survives_a_transport_error_during_discovery_without
     world = sdk_world(_LeakWorld(httpx, asm="connect-error"))
     provider = _build(monkeypatch, kind)
     seen = _fake_login(provider)
-    with pytest.raises(httpx.ConnectError):
-        await _get(provider, httpx)
-    assert "authorize_url" not in seen
+    outcome = await _attempt(_get(provider, httpx))
     _assert_nothing_leaked(world)
+    assert isinstance(outcome, httpx.ConnectError), outcome
+    assert "authorize_url" not in seen
 
 
 @pytest.mark.asyncio
@@ -807,10 +823,10 @@ async def test_browser_login_with_a_server_error_on_protected_resource_metadata_
     world = sdk_world(_LeakWorld(httpx, prm="5xx", origin_asm=True))
     provider = _build(monkeypatch, kind)
     seen = _fake_login(provider)
-    with pytest.raises(OAuthFlowError):
-        await _get(provider, httpx)
-    assert "authorize_url" not in seen
+    outcome = await _attempt(_get(provider, httpx))
     _assert_nothing_leaked(world)
+    assert isinstance(outcome, OAuthFlowError), outcome
+    assert "authorize_url" not in seen
 
 
 @pytest.mark.asyncio
@@ -823,10 +839,10 @@ async def test_pinned_metadata_without_a_registration_endpoint_never_registers_o
     world = sdk_world(_LeakWorld(httpx))
     provider = _build(monkeypatch, kind, {"authorization_server": PINNED})
     _fake_login(provider)
-    with pytest.raises(OAuthFlowError, match="oauth.client_id"):
-        await _get(provider, httpx)
+    outcome = await _attempt(_get(provider, httpx))
     assert not [url for url in world.urls("POST") if urlsplit(url).netloc == "mcp.example"]
     _assert_nothing_leaked(world)
+    assert isinstance(outcome, OAuthFlowError) and "oauth.client_id" in str(outcome), outcome
 
 
 @pytest.mark.asyncio
@@ -837,7 +853,7 @@ async def test_pinned_login_with_a_preregistered_client_and_no_registration_endp
     pinned authority's token endpoint only."""
     world = sdk_world(_LeakWorld(httpx))
     provider = _build(monkeypatch, kind)
-    seen = _fake_login(provider)
+    seen = _fake_login(provider, iss=PINNED)
     response = await _get(provider, httpx)
     assert response.status_code == 200
     assert seen["authorize_url"].startswith(f"{HOST}/{TENANT}/oauth2/v2.0/authorize?")
@@ -882,19 +898,15 @@ async def test_legacy_provider_refresh_with_stored_pinned_metadata_goes_to_the_p
 async def test_legacy_provider_never_refreshes_against_guessed_endpoints(home, httpx, sdk_world, monkeypatch):
     """``build_oauth_auth`` has no pre-flight discovery: with stored tokens and no stored metadata the SDK would
     refresh at ``{mcp-origin}/token`` with the refresh token and client secret."""
-    from mcp.client.auth.exceptions import OAuthFlowError
     await _seed_refreshable(with_metadata=False)
     world = sdk_world(_LeakWorld(httpx))
     provider = _build(monkeypatch, "legacy")
     await provider._initialize()
     provider.context.token_expiry_time = time.time() - 1  # what the manager's provider seeds on a cold load
-    with pytest.raises(OAuthFlowError) as raised:  # the request the reviewer's probe built
-        await provider._refresh_token()
-    _names_key_and_server(raised.value)
-    with pytest.raises(OAuthFlowError) as raised:  # and the real request
-        await _get(provider, httpx)
-    _names_key_and_server(raised.value)
-    _assert_nothing_leaked(world)
+    built = await _attempt(provider._refresh_token())  # the request the reviewer's probe built
+    assert not hasattr(built, "url"), f"a refresh request to {getattr(built, 'url', None)} was built"
+    _assert_refused(built, world)
+    _assert_refused(await _attempt(_get(provider, httpx)), world)  # and the real request
 
 
 FAILURES = [
@@ -915,19 +927,15 @@ async def test_a_failed_initialization_does_not_unlock_the_next_request(
         home, httpx, sdk_world, monkeypatch, world_kwargs):
     """The SDK sets ``_initialized`` before the pinned pre-flight discovery runs. The second request used to skip
     initialization and refresh at the guessed ``{mcp-origin}/token`` with the refresh token and client secret."""
-    from mcp.client.auth.exceptions import OAuthFlowError
     await _seed_refreshable(with_metadata=False)
     world = sdk_world(_LeakWorld(httpx, **world_kwargs))
     provider = _build(monkeypatch, "manager")
-    messages = []
-    for _ in range(2):  # the same provider instance, consecutive requests
-        with pytest.raises(OAuthFlowError) as raised:
-            await _get(provider, httpx)
-        _names_key_and_server(raised.value)
-        messages.append(str(raised.value))
-        assert provider._initialized is False
-        _assert_nothing_leaked(world)
-    assert messages[0] == messages[1]
+    outcomes = [await _attempt(_get(provider, httpx)) for _ in range(2)]  # same provider, consecutive requests
+    _assert_nothing_leaked(world)  # first the property that matters: nothing was sent, on either request
+    for outcome in outcomes:
+        _assert_refused(outcome, world)
+    assert str(outcomes[0]) == str(outcomes[1])  # the second request failed the same way
+    assert provider._initialized is False
     # The stored login is untouched in memory-independent terms: nothing was written, nothing was sent.
     assert json.loads((home / "mcp-tokens" / "srv.json").read_text())["refresh_token"] == "RT-0"
 
@@ -938,7 +946,6 @@ async def test_refresh_is_gated_on_the_pinned_metadata_even_when_initialization_
         home, httpx, sdk_world, monkeypatch, kind):
     """The second, independent guard: the exact state the reviewer's probe reached (initialized, refreshable
     tokens, no metadata) still cannot refresh."""
-    from mcp.client.auth.exceptions import OAuthFlowError
     await _seed_refreshable(with_metadata=False)
     world = sdk_world(_LeakWorld(httpx))
     provider = _build(monkeypatch, kind)
@@ -947,13 +954,10 @@ async def test_refresh_is_gated_on_the_pinned_metadata_even_when_initialization_
     provider.context.client_info = await storage.get_client_info()
     provider.context.token_expiry_time = time.time() - 1
     provider._initialized = True
-    with pytest.raises(OAuthFlowError) as raised:
-        await provider._refresh_token()
-    _names_key_and_server(raised.value)
-    with pytest.raises(OAuthFlowError) as raised:
-        await _get(provider, httpx)
-    _names_key_and_server(raised.value)
-    _assert_nothing_leaked(world)
+    built = await _attempt(provider._refresh_token())
+    assert not hasattr(built, "url"), f"a refresh request to {getattr(built, 'url', None)} was built"
+    _assert_refused(built, world)
+    _assert_refused(await _attempt(_get(provider, httpx)), world)
 
 
 @pytest.mark.asyncio
@@ -964,27 +968,26 @@ async def test_code_exchange_and_authorization_request_are_gated_on_the_pinned_m
     provider = _build(monkeypatch, kind)
     seen = _fake_login(provider)
     provider.context.client_info = await provider.context.storage.get_client_info()
-    with pytest.raises(OAuthFlowError, match="oauth.authorization_server"):
-        await provider._exchange_token_authorization_code("code-1", "v" * 43)
-    with pytest.raises(OAuthFlowError, match="oauth.authorization_server"):
-        await provider._perform_authorization()
-    assert "authorize_url" not in seen
+    built = await _attempt(provider._exchange_token_authorization_code("code-1", "v" * 43))
+    assert not hasattr(built, "url"), f"an exchange request to {getattr(built, 'url', None)} was built"
+    assert isinstance(built, OAuthFlowError) and "oauth.authorization_server" in str(built), built
+    outcome = await _attempt(provider._perform_authorization())
+    assert "authorize_url" not in seen  # the browser was not opened
+    assert isinstance(outcome, OAuthFlowError) and "oauth.authorization_server" in str(outcome), outcome
 
 
 @pytest.mark.asyncio
 async def test_pinned_prefetch_rejects_a_protected_resource_that_names_another_server(
         home, httpx, sdk_world, monkeypatch):
     """The browser and device paths validate the PRM ``resource``; the pinned cold-start prefetch now does too."""
-    from mcp.client.auth.exceptions import OAuthFlowError
     await _seed_refreshable(with_metadata=False)
     world = sdk_world(_LeakWorld(httpx, prm_resource="https://other.example/"))
     provider = _build(monkeypatch, "manager")
-    with pytest.raises(OAuthFlowError, match="does not match expected") as raised:
-        await provider._initialize()
-    _names_key_and_server(raised.value)
+    outcome = await _attempt(provider._initialize())
+    _assert_refused(outcome, world)
+    assert "does not match expected" in str(outcome)
     assert provider._initialized is False
     assert provider.context.protected_resource_metadata is None  # not adopted
-    _assert_nothing_leaked(world)
 
 
 @pytest.mark.asyncio
@@ -1004,9 +1007,9 @@ async def test_device_login_without_protected_resource_metadata_sends_nothing_se
     from mcp.client.auth.exceptions import OAuthFlowError
     from tools.mcp_oauth_device import login_device
     world = sdk_world(_LeakWorld(httpx, prm="absent", origin_asm=True))
-    with pytest.raises(OAuthFlowError, match="oauth.authorization_server"):
-        await login_device("srv", RESOURCE, dict(PREREGISTERED))
+    outcome = await _attempt(login_device("srv", RESOURCE, dict(PREREGISTERED)))
     _assert_nothing_leaked(world)
+    assert isinstance(outcome, OAuthFlowError) and "oauth.authorization_server" in str(outcome), outcome
 
 
 # ---------------------------------------------------------------------------
