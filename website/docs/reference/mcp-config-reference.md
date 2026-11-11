@@ -425,11 +425,41 @@ mcp_servers:
       client_metadata_url: "https://example.com/my-cimd.json"  # self-hosted document
       cimd: false                                              # force DCR
       user_agent: "My-MCP-Client/1.0"                          # token-request User-Agent
+      authorization_server: "https://login.example.com/<tenant-guid>/v2.0"  # pin one issuer (see below)
+      include_resource: false                                  # omit the RFC 8707 `resource` parameter
 ```
 
 `client_metadata_url` must be an HTTPS URL with a path (no bare origin, no fragment, no userinfo, no `.`/`..` segments) that returns `200` and `Content-Type: application/json` with **no redirect** — authorization servers are forbidden from following redirects when fetching it. Hermes still pins its callback to the same `27890`–`27894` range, so a self-hosted document must declare all ten loopback URIs (`http://127.0.0.1:<port>/callback` and `http://localhost:<port>/callback` for each port), and its `client_id` must be its own URL.
 
 `user_agent` replaces the default `User-Agent` on **token-endpoint requests only** (authorization-code exchange, refresh and the device-flow token poll). Without it Hermes sends `Hermes-Agent/<version>` — never a header-less request, which WAF-fronted authorization servers answer with `403`. It never applies to MCP traffic, and no other token-request headers are configurable. Empty or null values are ignored. A failed exchange reports the status plus a short, redacted excerpt of the error body (a WAF's "Request blocked" page vs the issuer's `invalid_grant`), so the cause is visible without packet captures. `hermes mcp login` clears the stale grant and client registration before re-authorizing but keeps the cached authorization-server metadata, so the announced authorize URL stays the discovered one even when the metadata document cannot be re-fetched.
+
+#### Pinning the authorization server and omitting `resource`
+
+Two keys exist for servers behind Microsoft Entra, and both are off unless set. With neither key, nothing changes.
+
+`authorization_server` is an HTTPS issuer URL (no userinfo, query or fragment) that Hermes uses instead of the first server the resource advertises. Entra-protected servers typically advertise a shared authority such as `https://login.microsoftonline.com/organizations/v2.0`. That authority's metadata document names a template issuer, `https://login.microsoftonline.com/{tenantid}/v2.0`, which fails the exact issuer check (RFC 8414 §3.3) with `Authorization server metadata issuer mismatch`. A tenant-specific authority publishes an issuer equal to its own URL, so pinning it passes:
+
+```yaml
+mcp_servers:
+  entra_protected:
+    url: "https://mcp.example.com/mcp"
+    auth: oauth
+    oauth:
+      authorization_server: "https://login.microsoftonline.com/<tenant-guid>/v2.0"
+```
+
+Entra's discovery document advertises no registration endpoint, so a pinned Entra server normally also needs a registered app: set `oauth.client_id` (and `oauth.client_secret` where the app requires one) as described above.
+
+Rules for a pinned server:
+
+- The value must share the HTTPS origin (scheme, host, port) of at least one authorization server the resource advertises. Otherwise login fails with `oauth.authorization_server must share an advertised authorization server's HTTPS origin`, and nothing is sent to the pinned host.
+- The metadata document must name exactly the pinned value as its `issuer`. The origin-based leniency described in the OAuth section does not apply, so pinning the shared `organizations` authority itself still fails.
+- The same applies to `hermes mcp login --flow device`.
+- On a restart, Hermes never refreshes against guessed endpoints: if the pinned authority's metadata cannot be discovered, connecting fails instead of falling back to `{server}/token`.
+- Stored client credentials bound to a different issuer, and the tokens that came with them, are discarded. Stored metadata for a different issuer is dropped and rediscovered from the pinned authority.
+- An invalid value (not HTTPS, userinfo, query, fragment, not a string) raises a `ValueError` naming the key.
+
+`include_resource` (boolean, default `true`) controls the RFC 8707 `resource` parameter. Set it to `false` to omit `resource` from the authorization, token (code exchange, refresh and device poll) and device-authorization requests of that server only. Use it for servers whose authorization server derives the audience from the requested scope and rejects a `resource` that does not match, as Microsoft Entra v2 can. A non-boolean value (including the strings `"true"` and `"false"`) raises a `ValueError`.
 
 OAuth discovery and dynamic-client-registration requests (the `/.well-known/...` metadata documents and the `registration_endpoint` POST) always carry `User-Agent: Hermes-Agent/<version>`. The MCP SDK builds those requests without any client default headers, and WAF-fronted authorization servers answer a header-less request with `403` — the metadata document then looks unreadable, registration falls back to a guessed `/register` on the MCP host, and the login fails with `Registration failed: 404`. When every metadata fetch does fail, the error now leads with those statuses (`Could not read authorization-server metadata (403 from https://…/.well-known/oauth-authorization-server; …)`) before the registration fallback's own error.
 
