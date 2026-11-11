@@ -1162,3 +1162,19 @@ async def test_a_failed_initialization_of_the_legacy_provider_does_not_unlock_th
     with pytest.raises(OSError):
         await provider._initialize()
     assert provider._initialized is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("world_kwargs", [
+    pytest.param({"asm": "absent"}, id="no-authorization-server-metadata"),
+    pytest.param({"prm": "absent", "origin_asm": True}, id="no-protected-resource-metadata"),
+])
+async def test_pinned_login_without_metadata_never_registers_a_client_on_the_mcp_origin(
+        home, httpx, sdk_world, monkeypatch, kind, world_kwargs):
+    """No ``oauth.client_id`` and no usable metadata: the SDK's registration request goes to ``{mcp-origin}/register``."""
+    world = sdk_world(_LeakWorld(httpx, **world_kwargs))
+    provider = _build(monkeypatch, kind, {"authorization_server": PINNED})
+    _fake_login(provider)
+    outcome = await _attempt(_get(provider, httpx))
+    _assert_refused(outcome, world)
