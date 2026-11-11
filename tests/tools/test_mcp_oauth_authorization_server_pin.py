@@ -445,6 +445,9 @@ async def test_stored_client_bound_to_another_issuer_is_dropped_with_its_tokens(
 
     assert provider.context.client_info is None
     assert provider.context.current_tokens is None
+    # Excluded from the running process only: the files are still there for a later sign-in to replace.
+    assert (home / "mcp-tokens" / "srv.client.json").exists()
+    assert json.loads((home / "mcp-tokens" / "srv.json").read_text())["refresh_token"] == "RT-0"
 
 
 @pytest.mark.asyncio
@@ -681,7 +684,8 @@ class _LeakWorld:
             if path.startswith("/.well-known/oauth-protected-resource"):
                 return self._prm(j)
             if self.origin_asm and path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
-                return j(200, {"issuer": ORIGIN, "authorization_endpoint": f"{ORIGIN}/authorize",
+                # ``origin_asm="claims-pin"``: the MCP origin names the pinned issuer but keeps its own endpoints
+                return j(200, {"issuer": PINNED if self.origin_asm == "claims-pin" else ORIGIN, "authorization_endpoint": f"{ORIGIN}/authorize",
                                "token_endpoint": f"{ORIGIN}/token", "registration_endpoint": f"{ORIGIN}/register",
                                "response_types_supported": ["code"]})
             return j(404)
@@ -1098,3 +1102,63 @@ def test_a_changed_pin_is_not_applied_to_a_provider_the_manager_already_cached(h
     assert first._hermes_authorization_server == PINNED
     manager.evict("srv")  # what a restart amounts to
     assert manager.get_or_build_provider("srv", RESOURCE, {"authorization_server": other})._hermes_authorization_server == other
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_browser_login_does_not_accept_a_resource_origin_document_that_names_the_pinned_issuer(
+        home, httpx, sdk_world, monkeypatch, kind):
+    """The MCP origin cannot stand in for the pinned authority by copying its issuer into its own document."""
+    from mcp.client.auth.exceptions import OAuthFlowError
+    world = sdk_world(_LeakWorld(httpx, prm="absent", origin_asm="claims-pin"))
+    provider = _build(monkeypatch, kind)
+    seen = _fake_login(provider)
+    outcome = await _attempt(_get(provider, httpx))
+    _assert_nothing_leaked(world)
+    assert isinstance(outcome, OAuthFlowError), outcome
+    assert "authorize_url" not in seen
+
+
+@pytest.mark.asyncio
+async def test_pinned_prefetch_does_not_accept_a_resource_origin_document_that_names_the_pinned_issuer(
+        home, httpx, sdk_world, monkeypatch):
+    """Without protected-resource metadata the pre-flight discovery would look for the document on the MCP origin,
+    where a document that copies the pinned issuer passes the issuer comparison and brings its own token endpoint."""
+    await _seed_refreshable(with_metadata=False)
+    world = sdk_world(_LeakWorld(httpx, prm="absent", origin_asm="claims-pin"))
+    provider = _build(monkeypatch, "manager")
+    outcomes = [await _attempt(_get(provider, httpx)) for _ in range(2)]
+    for outcome in outcomes:
+        _assert_refused(outcome, world)
+    assert not [url for url in world.urls() if "/.well-known/oauth-authorization-server" in url
+                and urlsplit(url).netloc == "mcp.example"]  # the origin was not even asked for a document
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_refused_request_does_not_wedge_the_provider(home, httpx, sdk_world, monkeypatch, kind):
+    """A request the pin refuses mid-flow must release the SDK's lock: the next request on the same provider has
+    to be refused too, not wait for it."""
+    import asyncio
+    sdk_world(_LeakWorld(httpx))
+    provider = _build(monkeypatch, kind, {"authorization_server": PINNED})  # no client: registration is attempted
+    _fake_login(provider)
+    for _ in range(3):
+        outcome = await _attempt(asyncio.wait_for(_get(provider, httpx), 5))
+        assert "oauth.client_id" in str(outcome), repr(outcome)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_initialization_of_the_legacy_provider_does_not_unlock_the_next_request(
+        home, httpx, sdk_world, monkeypatch):
+    """The mixin enforces the same rule: ``_initialized`` stays False when initialization fails part-way."""
+    await _seed_refreshable(with_metadata=False)
+    sdk_world(_LeakWorld(httpx))
+    provider = _build(monkeypatch, "legacy")
+
+    def broken():
+        raise OSError("metadata file unreadable")
+    monkeypatch.setattr(provider.context.storage, "load_oauth_metadata", broken)
+    with pytest.raises(OSError):
+        await provider._initialize()
+    assert provider._initialized is False
