@@ -69,6 +69,41 @@ def _with_discovery_context(exc: Exception, failures: list[str]):
 
 
 
+_AUTHORIZATION_SERVER_FORM = ("oauth.authorization_server must be an HTTPS issuer URL without userinfo, "
+                              "query or fragment")
+
+
+def _validate_authorization_server(value: Any) -> None:
+    """Reject an ``oauth.authorization_server`` that cannot be compared exactly with a metadata ``issuer``.
+
+    Metadata issuers reach the comparison as the SDK's ``OAuthMetadata.issuer`` (a pydantic ``AnyHttpUrl`` that
+    keeps an empty path), which lowercases the scheme and host, drops a default port and percent-encodes raw
+    characters. The pin is compared with that string, so it must already be written the way that type prints
+    it; any other spelling could never match and would only fail at login. Raises ``ValueError`` naming the key.
+    """
+    try:
+        parts = urlsplit(value) if isinstance(value, str) else None
+    except ValueError:  # e.g. an unbalanced IPv6 bracket
+        parts = None
+    if (parts is None or parts.scheme != "https" or not parts.hostname or parts.username is not None
+            or parts.query or parts.fragment):
+        raise ValueError(_AUTHORIZATION_SERVER_FORM)
+    from pydantic import AnyHttpUrl, BaseModel, ConfigDict, ValidationError
+
+    class _Issuer(BaseModel):  # same URL type and settings as ``mcp.shared.auth.OAuthMetadata.issuer``
+        model_config = ConfigDict(url_preserve_empty_path=True)
+        issuer: AnyHttpUrl
+
+    try:
+        canonical = str(_Issuer(issuer=value).issuer)
+    except ValidationError:  # e.g. a port outside 1-65535 or not a number
+        raise ValueError(f"{_AUTHORIZATION_SERVER_FORM}; {value!r} is not a valid URL") from None
+    if parts.hostname.endswith("."):  # pydantic keeps a trailing dot, but no advertised server is spelled with one
+        canonical = canonical.replace(parts.hostname, parts.hostname.rstrip("."), 1)
+    if canonical != value:
+        raise ValueError(f"oauth.authorization_server must be written in its canonical form: {canonical}")
+
+
 class _RefreshCompletedByPeer(Exception):
     """Restart the SDK auth flow: a peer rotated the grant we were about to present."""
 
@@ -89,13 +124,12 @@ class HermesProviderMixin:
 
     def __init__(self, *args: Any, token_user_agent: str | None = None, oauth_flow: str = "browser",
                  authorization_server: str | None = None, include_resource: bool = True, **kwargs: Any):
+        if include_resource is None:  # YAML ``include_resource:`` with no value: the default, like the sibling keys
+            include_resource = True
         if not isinstance(include_resource, bool):
             raise ValueError("oauth.include_resource must be a boolean")
         if authorization_server is not None:
-            parts = urlsplit(authorization_server) if isinstance(authorization_server, str) else None
-            if (parts is None or parts.scheme != "https" or not parts.hostname or parts.username is not None
-                    or parts.query or parts.fragment):
-                raise ValueError("oauth.authorization_server must be an HTTPS issuer URL without userinfo, query or fragment")
+            _validate_authorization_server(authorization_server)
         self._hermes_authorization_server = authorization_server
         super().__init__(*args, **kwargs)
         self._hermes_include_resource = include_resource
@@ -122,6 +156,56 @@ class HermesProviderMixin:
         from mcp.client.auth.exceptions import OAuthFlowError
         raise OAuthFlowError("oauth.authorization_server must share an advertised authorization server's HTTPS origin")
 
+    # -- oauth.authorization_server invariant -------------------------------------------------------
+    # With a pin, nothing that carries a client secret, authorization code, PKCE verifier or refresh token
+    # (registration, authorization redirect, code exchange, refresh) may leave the process unless the active
+    # authorization-server metadata names exactly the pinned issuer. The SDK decides several of those paths
+    # on its own (no protected-resource metadata, no authorization-server metadata, a retry after a failed
+    # initialization) and falls back to endpoints guessed on the MCP origin, so the check is made where the
+    # request is built or yielded, not where the authority is selected. Unpinned providers skip all of it.
+
+    def _hermes_pin_label(self) -> str:
+        name = getattr(self, "_hermes_server_name", "") or getattr(getattr(self.context, "storage", None), "_server_name", "")
+        return f"MCP OAuth '{name}'" if name else "MCP OAuth"
+
+    def _hermes_pinned_issuer_matches(self, metadata: Any) -> bool:
+        """Exact comparison: the SDK-normalized metadata issuer against the canonical configured value.
+        No trailing-slash, case or default-port tolerance; ``https://x/a`` and ``https://x/a/`` differ."""
+        return metadata is not None and str(metadata.issuer) == self._hermes_authorization_server
+
+    def _hermes_require_pinned_authority(self, action: str) -> None:
+        """Raise ``OAuthFlowError`` unless *action* may go ahead: always for an unpinned provider, else only
+        when the active metadata names the pinned issuer. Sends nothing; the message carries no credential."""
+        pin = getattr(self, "_hermes_authorization_server", None)
+        if pin is None or self._hermes_pinned_issuer_matches(self.context.oauth_metadata):
+            return
+        from mcp.client.auth.exceptions import OAuthFlowError
+        meta = self.context.oauth_metadata
+        found = (f"the active authorization-server metadata names {meta.issuer}" if meta is not None
+                 else "no authorization-server metadata was found for it")
+        raise OAuthFlowError(
+            f"{self._hermes_pin_label()}: oauth.authorization_server is {pin} but {found}; {action} was not sent. "
+            "Check the key (and that the server advertises that authority), then sign in again.")
+
+    def _hermes_require_pinned_destination(self, outgoing: Any) -> None:
+        """For a pinned provider, a request the SDK yields other than the MCP request itself and a GET of
+        discovery metadata must go to an endpoint of the pinned metadata: its token or registration endpoint.
+        This stops the SDK's guessed ``{mcp-origin}/register`` (an authorization server without a
+        ``registration_endpoint``) as well as a request built while the metadata is missing."""
+        if getattr(self, "_hermes_authorization_server", None) is None or outgoing.method == "GET":
+            return
+        self._hermes_require_pinned_authority("a registration, token or refresh request")
+        meta = self.context.oauth_metadata
+        url = outgoing.url
+        if any(endpoint is not None and url == type(url)(str(endpoint))
+               for endpoint in (meta.token_endpoint, meta.registration_endpoint)):
+            return
+        from mcp.client.auth.exceptions import OAuthFlowError
+        raise OAuthFlowError(
+            f"{self._hermes_pin_label()}: a request to {url} was not sent because it is not the token or "
+            "registration endpoint in the metadata of oauth.authorization_server. If that server publishes no "
+            "registration_endpoint, set oauth.client_id (and client_secret) instead of relying on registration.")
+
     async def _perform_authorization(self):
         info = self.context.client_info
         grants = getattr(info, "grant_types", None) or []
@@ -131,6 +215,7 @@ class HermesProviderMixin:
             raise OAuthNonInteractiveError(
                 "MCP device authorization requires `hermes mcp login <server> --flow device`; "
                 "background reconnects cannot start a device login")
+        self._hermes_require_pinned_authority("the authorization request")  # before the browser is opened
         self._tolerate_missing_iss_for_known_server()
         self._request_google_offline_access()
         return await super()._perform_authorization()
@@ -253,6 +338,7 @@ class HermesProviderMixin:
             self.context.client_info = OAuthClientInformationFull.model_validate(data)
 
     async def _exchange_token_authorization_code(self, *args: Any, **kwargs: Any):
+        self._hermes_require_pinned_authority("the authorization-code exchange")
         self._coerce_client_secret_post()
         return self._prepare_token_request(await super()._exchange_token_authorization_code(*args, **kwargs))
 
@@ -300,6 +386,11 @@ class HermesProviderMixin:
                             raise _with_discovery_context(exc, discovery_failures) from exc
                         raise
                     if out is not request:
+                        try:
+                            self._hermes_require_pinned_destination(out)
+                        except Exception:
+                            await inner.aclose()  # release the SDK's context.lock now, not at GC
+                            raise
                         stamp_default_user_agent(out)
                     # Full bidirectional delegation: the SDK drives this flow with
                     # asend(response), so `async for` would swallow the response and
@@ -336,6 +427,7 @@ class HermesProviderMixin:
         aborted) by one task, and async_auth_flow cannot interleave two
         refreshes inside one process.
         """
+        self._hermes_require_pinned_authority("the refresh request")  # independent of how initialization went
         self._coerce_client_secret_post()
         await self._hermes_acquire_refresh_fence()
         try:
@@ -439,6 +531,16 @@ class HermesProviderMixin:
         """Load stored state, restore persisted server metadata when the SDK has none (so the issuer
         check and any refresh see the discovered ``issuer``/``token_endpoint`` instead of SDK guesses),
         then enforce refresh-token issuer binding."""
+        try:
+            await self._hermes_initialize()
+        except BaseException:
+            if getattr(self, "_hermes_authorization_server", None) is not None:
+                # The SDK sets ``_initialized`` before the steps that can fail here. Left True, the next
+                # request would skip initialization and refresh without the pinned metadata.
+                self._initialized = False
+            raise
+
+    async def _hermes_initialize(self) -> None:
         await super()._initialize()
         storage = self.context.storage
         from tools.mcp_oauth import HermesTokenStorage
@@ -449,8 +551,8 @@ class HermesProviderMixin:
         selected = getattr(self, "_hermes_authorization_server", None)
         if selected is not None:
             meta = self.context.oauth_metadata
-            if meta is not None and str(meta.issuer) != selected:
-                self.context.oauth_metadata = None
+            if meta is not None and not self._hermes_pinned_issuer_matches(meta):
+                self.context.oauth_metadata = None  # exact comparison: another issuer, or the same one with a trailing slash
             elif meta is not None:
                 self.context.auth_server_url = selected
             from mcp.client.auth.utils import credentials_match_issuer
