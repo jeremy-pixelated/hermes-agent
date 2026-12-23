@@ -246,10 +246,8 @@ class GatewaySessionStore:
         params = _creation_policy(launch or {})
         params["cwd"] = _launch_cwd()
         params["source"] = self._create_source()
-        # Main's row stamp (run_agent._launch_cwd_for_session): this process's cwd (``-w`` never
-        # chdirs, so the repo root), only for a CLI-family label on a local terminal backend.
         local = (os.getenv("TERMINAL_ENV") or "local").strip().lower() in ("", "local")
-        params["row_cwd"] = os.getcwd() if record_cwd and local and params["source"] in CLI_FAMILY_SOURCES else ""
+        params["row_cwd"] = os.getcwd() if record_cwd and local and params["source"] in CLI_FAMILY_SOURCES | {"gui", "tui"} else ""
         if title:
             params["title"] = title
         params.update(self.client_env())

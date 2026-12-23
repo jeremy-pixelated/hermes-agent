@@ -648,6 +648,18 @@ def test_row_cwd_is_mains_stamp_while_the_tools_run_in_terminal_cwd(store, monke
     assert [p for m, p in client.calls if m == "session.create"][-1]["row_cwd"] == ""
 
 
+@pytest.mark.parametrize("source", ["gui", "tui"])
+def test_explicit_interactive_source_keeps_the_launch_dir_as_row_cwd(store, monkeypatch, tmp_path, source):
+    db, client = store
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TERMINAL_ENV", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", source)
+    monkeypatch.setenv("HERMES_SESSION_SOURCE_EXPLICIT", "1")
+    db.open_session(cli(), {"toolsets": ["file"]})
+    params = [p for m, p in client.calls if m == "session.create"][-1]
+    assert params["source"] == source and params["row_cwd"] == str(tmp_path.resolve())
+
+
 @pytest.mark.parametrize("backend", ["docker", "ssh"])
 def test_a_sandbox_backend_sends_the_host_launch_dir_not_its_terminal_cwd(store, monkeypatch, tmp_path, backend):
     """A docker/ssh ``terminal.cwd`` (bridged to TERMINAL_CWD) names a path inside the sandbox. The
