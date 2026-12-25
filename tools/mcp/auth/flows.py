@@ -1171,9 +1171,10 @@ async def _authorize(client, provider, cfg):
         raise RuntimeError(f"Device authorization failed: {safe_error}")
 
 
-async def login_device(name, server_url, oauth_config):
+async def login_device(name, server_url, oauth_config, connect_via=None):
     from tools.mcp.auth.coordinator import HermesMCPOAuthProvider, bind_configured_client, bind_issuer_from_context, get_manager, prepare_oauth_config  # health: allow PLC0415 -- keep mcp SDK lazy on startup
     from tools.mcp.connection import sdk_httpx  # health: allow PLC0415 -- keep mcp SDK lazy on startup
+    from tools.mcp.transport import _connect_via_mounts  # health: allow PLC0415 -- keep mcp SDK lazy on startup
     cfg, storage = prepare_oauth_config(name, server_url, oauth_config)
     cfg["_resolved_port"] = cfg.get("redirect_port", 8420)
     provider = HermesMCPOAuthProvider(
@@ -1184,8 +1185,9 @@ async def login_device(name, server_url, oauth_config):
         token_user_agent=cfg.get("user_agent"),
     )
     httpx = sdk_httpx()
+    mounts = _connect_via_mounts(httpx, server_url, connect_via, True, name)
     try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False, mounts=mounts) as client:
             await _discover(client, provider)
             await _register(client, provider, cfg)
             tokens = await _authorize(client, provider, cfg)

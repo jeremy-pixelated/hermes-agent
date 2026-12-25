@@ -53,6 +53,7 @@ mcp_servers:
 | `ssl_verify` | bool or string | HTTP | TLS verification. `true` (default) uses system CAs, `false` disables verification (insecure), or a string path to a custom CA bundle (PEM) |
 | `client_cert` | string or list | HTTP | mTLS client certificate. String = path to a PEM file containing cert + key. List `[cert, key]` = separate files. List `[cert, key, password]` = encrypted key |
 | `client_key` | string | HTTP | Path to the client private key, when `client_cert` is a string and the key is in a separate file |
+| `connect_via` | mapping | HTTP | Dial a fixed `address` (IP), optionally through a `proxy`, while the URL keeps its host name (see below) |
 | `enabled` | bool | both | Skip the server entirely when false |
 | `timeout` | number | both | Tool call timeout in seconds (default: `300`) |
 | `connect_timeout` | number | both | Initial connection timeout in seconds (default: `60`) |
@@ -216,6 +217,27 @@ Behavior:
 ## Empty result behavior
 
 If filtering removes all server-native tools and no utility tools are registered, Hermes does not create an empty MCP runtime toolset for that server.
+
+## Reaching a server at a fixed address (`connect_via`)
+
+Use this when the server's host name resolves to an address that refuses this machine, but another path exists, for example through a VPN or a local proxy:
+
+```yaml
+mcp_servers:
+  internal:
+    url: "https://mcp.example.com/mcp"
+    connect_via:
+      address: "10.0.0.5"                # IP address to dial
+      proxy: "http://127.0.0.1:8888"     # optional
+```
+
+The URL, the `Host` header, TLS SNI, certificate checks and OAuth URLs keep the configured host name.
+
+- `address` is required and must be an IP address; `proxy` is optional. Anything else is a configuration error and the server does not connect.
+- It covers every request Hermes sends to that host name for this server, on any port: the MCP connection, and OAuth discovery, registration, token requests and device login when the authorization server shares the host name.
+- Requests to any other host, such as a separate authorization server, take their usual route. So does the browser that opens the OAuth login page.
+- `HTTP_PROXY`, `HTTPS_PROXY` and the system proxy are not used for the pinned host name; other hosts and other servers still follow them.
+- The content-type probe is skipped, as with `skip_preflight: true`.
 
 ## Example configs
 

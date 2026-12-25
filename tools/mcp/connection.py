@@ -117,7 +117,7 @@ def _header_auth_park_key(identity: Optional[str], config: dict) -> str:
 
 class MCPServerTask:
     _MCP_CONTENT_TYPES = _MCP_CONTENT_TYPES
-    _REMOTE_REBIND_KEYS = ("url", "auth", "oauth", "headers", "transport", "client_cert", "client_key")
+    _REMOTE_REBIND_KEYS = ("url", "auth", "oauth", "headers", "transport", "client_cert", "client_key", "connect_via")
 
     def __init__(self, name: str):
         self.name = name
@@ -647,6 +647,9 @@ class MCPServerTask:
             if (
                 config.get("transport") != "sse"
                 and not config.get("skip_preflight")
+                # The probe's httpx cannot keep the TLS host name through a proxy, and probing the
+                # resolved address would send it the configured headers.
+                and config.get("connect_via") is None
                 and liveness_for(self.name).kind != "server_json"
                 and not self._ready.is_set()
                 and self._auth_type != "oauth"
@@ -1132,7 +1135,10 @@ class MCPServerTask:
             return None
         try:
             from tools.mcp.auth.coordinator import get_manager  # health: allow PLC0415 -- keep OAuth coordinator lazy
-            return get_manager().get_or_build_provider(self.name, url, config.get("oauth"))
+            provider = get_manager().get_or_build_provider(self.name, url, config.get("oauth"))
+            if provider is not None:
+                provider._hermes_connect_via = config.get("connect_via")
+            return provider
         except Exception as exc:
             logger.warning("MCP OAuth setup failed for '%s': %s", self.name, exc)
             raise
@@ -1156,6 +1162,7 @@ class MCPServerTask:
                 oauth_auth=auth,
                 rejection_sink=self._http_rejection,
                 server_name=self.name,
+                connect_via=(getattr(self, "_config", None) or {}).get("connect_via"),
             )
 
         return sse_client(
@@ -1188,6 +1195,7 @@ class MCPServerTask:
                 configured_header_names=configured_header_names,
                 rejection_sink=self._http_rejection,
                 server_name=self.name,
+                connect_via=(getattr(self, "_config", None) or {}).get("connect_via"),
             ) as http_client:
                 async with streamable_http_client(
                     url,

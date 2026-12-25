@@ -1695,6 +1695,11 @@ platform_toolsets:
 #     args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/user"]
 #   notion:
 #     url: https://mcp.notion.com/mcp
+#   internal:
+#     url: https://mcp.example.com/mcp
+#     connect_via:                     # dial a fixed address; URL, Host header and TLS keep the host name
+#       address: "10.0.0.5"            # IP address (required)
+#       proxy: "http://127.0.0.1:8888" # optional
 #   github:
 #     command: npx
 #     args: ["-y", "@modelcontextprotocol/server-github"]

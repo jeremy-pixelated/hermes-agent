@@ -5,6 +5,7 @@ protocol negotiation and initial tool discovery. Split from tools/mcp/client.py.
 import codecs
 from dataclasses import dataclass
 import hashlib
+import ipaddress
 import shutil
 import subprocess
 import sys
@@ -120,6 +121,45 @@ def _mcp_proxy_mounts(httpx_mod, url: str, ssl_verify, client_cert, server_name:
     return mounts or None
 
 
+def _connect_via_mounts(httpx_mod, url: str, connect_via: Any, effective_verify: Any, server_name: str = "") -> Optional[dict]:
+    """Mount that reaches *url*'s host at a fixed address, or ``None`` when ``connect_via`` is not set.
+
+    ``mcp_servers.<name>.connect_via: {address: <ip>, proxy: <url>}`` dials ``address`` (through the
+    optional ``proxy``) for every request to that host, while the URL, the ``Host`` header, TLS SNI and
+    certificate checks, and the OAuth issuer and resource URLs keep the host name. Requests to other
+    hosts take their usual route. Use it when the host name resolves to an address that refuses this
+    machine but another path exists.
+    """
+    if connect_via is None:
+        return None
+    if not isinstance(connect_via, dict):
+        raise ValueError(f"MCP server '{server_name}': connect_via must be a mapping with 'address' and optional 'proxy'")
+    try:
+        address = str(ipaddress.ip_address(str(connect_via.get("address") or "").strip()))
+    except ValueError as exc:
+        raise ValueError(f"MCP server '{server_name}': connect_via.address must be an IP address") from exc
+    proxy_url = normalize_proxy_url(connect_via.get("proxy")) if connect_via.get("proxy") else None
+    inner = httpx_mod.AsyncHTTPTransport(verify=effective_verify, **({"proxy": proxy_url} if proxy_url else {}))
+
+    class _PinnedAddressTransport(httpx_mod.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            # A copy: auth retries and redirects reuse the caller's request and must still see the host name.
+            return await inner.handle_async_request(httpx_mod.Request(
+                request.method,
+                request.url.copy_with(host=address),
+                headers=request.headers,
+                stream=request.stream,
+                extensions={**request.extensions, "sni_hostname": request.url.raw_host.decode("ascii")},
+            ))
+
+        async def aclose(self):
+            await inner.aclose()
+
+    # httpx's own spelling of the host, so punycode, Unicode and upper-case names all match.
+    pattern = str(httpx_mod.URL(scheme="all", host=httpx_mod.URL(url).host))
+    return {pattern: _make_mcp_body_cap_transport(httpx_mod, _PinnedAddressTransport())}
+
+
 def _build_mcp_http_client(
     httpx_mod,
     url: str,
@@ -133,12 +173,16 @@ def _build_mcp_http_client(
     configured_header_names: Optional[set] = None,
     rejection_sink: Optional[dict] = None,
     server_name: str = "",
+    connect_via: Any = None,
 ):
     """Build a caller-owned httpx/httpx2 AsyncClient with body-cap, unified SSLContext mTLS,
     proxy mounts, redirect-header boundary, and optional rejection recorder."""
     effective_verify = _build_http_ssl_verify(ssl_verify, client_cert)
     inner_transport = httpx_mod.AsyncHTTPTransport(verify=effective_verify)
     mounts = _mcp_proxy_mounts(httpx_mod, url, effective_verify, None, server_name)
+    pinned = _connect_via_mounts(httpx_mod, url, connect_via, effective_verify, server_name)
+    if pinned:
+        mounts = {**(mounts or {}), **pinned}
     build_client = _make_redirect_header_stripper(
         httpx_mod,
         httpx_mod.URL(url),

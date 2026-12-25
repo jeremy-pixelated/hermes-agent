@@ -501,6 +501,8 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         self._hermes_server_name = server_name
         self._hermes_home = hermes_home
         self._hermes_preregistered = preregistered
+        # The server's ``connect_via``, for the metadata prefetch: it runs outside the server's own client.
+        self._hermes_connect_via: Any = None
         # oauth.client_id from config: its first successful sign-in binds it to that authorization server.
         self._hermes_configured_client_id = configured_client_id
         self._hermes_configured_client_secret = configured_client_secret
@@ -1131,6 +1133,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
 
     async def _prefetch_oauth_metadata(self) -> None:
         from tools.mcp.connection import sdk_httpx  # health: allow PLC0415 -- avoid coordinator<->client cycle
+        from tools.mcp.transport import _connect_via_mounts  # health: allow PLC0415 -- avoid coordinator<->client cycle
         httpx = sdk_httpx()
         if httpx is None:
             return
@@ -1183,7 +1186,8 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                 return True, None
             return (True, asm) if asm else (False, None)
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        mounts = _connect_via_mounts(httpx, server_url, self._hermes_connect_via, True, self._hermes_server_name)
+        async with httpx.AsyncClient(timeout=10.0, mounts=mounts) as client:
             prm_urls = build_protected_resource_metadata_discovery_urls(None, server_url)
             prm = await _first_valid(prm_urls, "PRM", _parse_prm)
             if prm:

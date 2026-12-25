@@ -435,6 +435,7 @@ class RunningFakeHttpMcpServer:
         ssl_keyfile: str | None = None,
         ssl_ca_certs: str | None = None,
         ssl_cert_reqs: int | None = None,
+        app_host: str = "127.0.0.1",  # a loopback name makes the SDK refuse any other Host header
     ) -> None:
         self.stateless = stateless
         self.legacy_sse = legacy_sse
@@ -442,6 +443,7 @@ class RunningFakeHttpMcpServer:
         self.ssl_keyfile = ssl_keyfile
         self.ssl_ca_certs = ssl_ca_certs
         self.ssl_cert_reqs = ssl_cert_reqs
+        self.app_host = app_host
         self.faults = HttpFaultConfig()
         self._mcp = self._build_mcp()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -533,14 +535,14 @@ class RunningFakeHttpMcpServer:
             starlette_app = self._mcp.sse_app(
                 sse_path="/sse",
                 message_path="/messages/",
-                host="127.0.0.1",
+                host=self.app_host,
             )
         else:
             starlette_app = self._mcp.streamable_http_app(
                 streamable_http_path="/mcp",
                 json_response=True,
                 stateless_http=self.stateless,
-                host="127.0.0.1",
+                host=self.app_host,
             )
         wrapped = _FaultASGIWrapper(starlette_app, self.faults)
         cfg_kwargs: dict[str, Any] = {"host": "127.0.0.1", "port": self.port, "log_level": "critical"}
